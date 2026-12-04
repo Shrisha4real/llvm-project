@@ -716,8 +716,39 @@ mlir::LogicalResult CIRGenFunction::emitOMPOrderedBlockAssocDirective(
                              "OpenMP OMPOrderedBlockAssocDirective");
   return mlir::failure();
 }
+/// Emit the lvalue of 'x' or 'v' of an atomic construct. Only scalar types
+/// with a simple lvalue map onto the single pointer the atomic ops take.
+static mlir::FailureOr<LValue>
+emitAtomicLValue(CIRGenFunction &cgf, const Expr *e, llvm::StringRef kind) {
+  if (!CIRGenFunction::hasScalarEvaluationKind(e->getType())) {
+    cgf.getCIRGenModule().errorNYI(
+        e->getSourceRange(),
+        (llvm::Twine("OpenMP atomic ") + kind + " of non-scalar type").str());
+    return mlir::failure();
+  }
+  LValue lv = cgf.emitLValue(e);
+  if (!lv.isSimple()) {
+    cgf.getCIRGenModule().errorNYI(
+        e->getSourceRange(),
+        (llvm::Twine("OpenMP atomic ") + kind + " of non-simple lvalue").str());
+    return mlir::failure();
+  }
+  return lv;
+}
+
+/// Emit 'atomic read', which is 'v = x;'.
 static mlir::LogicalResult emitAtomicRead(CIRGenFunction &cgf,
-                                          const OMPAtomicDirective &s) {
+                                          const OMPAtomicDirective &s,
+                                          mlir::Location begin,
+                                          mlir::Location end,
+                                          mlir::IntegerAttr hintAttr) {
+  mlir::FailureOr<LValue> xLValue = emitAtomicLValue(cgf, s.getX(), "read");
+  if (mlir::failed(xLValue))
+    return mlir::failure();
+  mlir::FailureOr<LValue> vLValue = emitAtomicLValue(cgf, s.getV(), "read");
+  if (mlir::failed(vLValue))
+    return mlir::failure();
+
   cgf.getCIRGenModule().errorNYI(s.getSourceRange(), "OpenMP atomic read");
   return mlir::failure();
 }
@@ -737,18 +768,10 @@ static mlir::LogicalResult emitAtomicUpdate(CIRGenFunction &cgf,
   CIRGenBuilderTy &builder = cgf.getBuilder();
 
   const Expr *xExpr = s.getX();
-  if (!CIRGenFunction::hasScalarEvaluationKind(xExpr->getType())) {
-    cgf.getCIRGenModule().errorNYI(xExpr->getSourceRange(),
-                                   "OpenMP atomic update of non-scalar type");
+  mlir::FailureOr<LValue> xLValue = emitAtomicLValue(cgf, xExpr, "update");
+  if (mlir::failed(xLValue))
     return mlir::failure();
-  }
-  LValue xLValue = cgf.emitLValue(xExpr);
-  if (!xLValue.isSimple()) {
-    cgf.getCIRGenModule().errorNYI(xExpr->getSourceRange(),
-                                   "OpenMP atomic update of non-simple lvalue");
-    return mlir::failure();
-  }
-  mlir::Value x = xLValue.getPointer();
+  mlir::Value x = xLValue->getPointer();
 
   // 'expr' in 'x binop= expr' is evaluated once, outside the atomic region.
   RValue exprRValue = cgf.emitAnyExpr(s.getExpr());
@@ -821,7 +844,7 @@ CIRGenFunction::emitOMPAtomicDirective(const OMPAtomicDirective &s) {
     return mlir::failure();
 
   if (s.hasClausesOfKind<OMPReadClause>())
-    return emitAtomicRead(*this, s);
+    return emitAtomicRead(*this, s, begin, end, hintAttr);
   if (s.hasClausesOfKind<OMPWriteClause>())
     return emitAtomicWrite(*this, s);
   return emitAtomicUpdate(*this, s, begin, end, hintAttr);
